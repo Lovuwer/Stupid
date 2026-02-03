@@ -1,0 +1,440 @@
+"""Tests for CredentialStoreAdapter."""
+
+import pytest
+
+from aden_tools.credentials import (
+    CREDENTIAL_SPECS,
+    CredentialError,
+    CredentialSpec,
+    CredentialStoreAdapter,
+)
+
+
+class TestCredentialStoreAdapter:
+    """Tests for CredentialStoreAdapter class."""
+
+    def test_get_returns_env_value(self, monkeypatch):
+        """get() returns environment variable value."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-api-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.get("brave_search") == "test-api-key"
+
+    def test_get_returns_none_when_not_set(self, monkeypatch):
+        """get() returns None when env var is not set."""
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.get("brave_search") is None
+
+    def test_get_raises_for_unknown_credential(self):
+        """get() raises KeyError for unknown credential name."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        with pytest.raises(KeyError) as exc_info:
+            creds.get("unknown_credential")
+
+        assert "unknown_credential" in str(exc_info.value)
+        assert "Available" in str(exc_info.value)
+
+    def test_is_available_true_when_set(self, monkeypatch):
+        """is_available() returns True when credential is set."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.is_available("brave_search") is True
+
+    def test_is_available_false_when_not_set(self, monkeypatch):
+        """is_available() returns False when credential is not set."""
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.is_available("brave_search") is False
+
+    def test_is_available_false_for_empty_string(self, monkeypatch):
+        """is_available() returns False for empty string."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.is_available("brave_search") is False
+
+    def test_get_spec_returns_spec(self):
+        """get_spec() returns the credential spec."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        spec = creds.get_spec("brave_search")
+
+        assert spec.env_var == "BRAVE_SEARCH_API_KEY"
+        assert "web_search" in spec.tools
+
+    def test_get_spec_raises_for_unknown(self):
+        """get_spec() raises KeyError for unknown credential."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        with pytest.raises(KeyError):
+            creds.get_spec("unknown")
+
+
+class TestCredentialStoreAdapterToolMapping:
+    """Tests for tool-to-credential mapping."""
+
+    def test_get_credential_for_tool(self):
+        """get_credential_for_tool() returns correct credential name."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.get_credential_for_tool("web_search") == "brave_search"
+
+    def test_get_credential_for_tool_returns_none_for_unknown(self):
+        """get_credential_for_tool() returns None for tools without credentials."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        assert creds.get_credential_for_tool("file_read") is None
+        assert creds.get_credential_for_tool("unknown_tool") is None
+
+    def test_get_missing_for_tools_returns_missing(self, monkeypatch):
+        """get_missing_for_tools() returns missing required credentials."""
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage()
+        missing = creds.get_missing_for_tools(["web_search", "file_read"])
+
+        assert len(missing) == 1
+        cred_name, spec = missing[0]
+        assert cred_name == "brave_search"
+        assert spec.env_var == "BRAVE_SEARCH_API_KEY"
+
+    def test_get_missing_for_tools_returns_empty_when_all_present(self, monkeypatch):
+        """get_missing_for_tools() returns empty list when all credentials present."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+        missing = creds.get_missing_for_tools(["web_search", "file_read"])
+
+        assert missing == []
+
+    def test_get_missing_for_tools_no_duplicates(self, monkeypatch):
+        """get_missing_for_tools() doesn't return duplicates for same credential."""
+        monkeypatch.delenv("SHARED_KEY", raising=False)
+
+        # Create spec where multiple tools share a credential
+        custom_specs = {
+            "shared_cred": CredentialSpec(
+                env_var="SHARED_KEY",
+                tools=["tool_a", "tool_b"],
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+        missing = creds.get_missing_for_tools(["tool_a", "tool_b"])
+
+        # Should only appear once even though two tools need it
+        assert len(missing) == 1
+
+
+class TestCredentialStoreAdapterValidation:
+    """Tests for validate_for_tools() behavior."""
+
+    def test_validate_for_tools_raises_for_missing(self, monkeypatch):
+        """validate_for_tools() raises CredentialError when required creds missing."""
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        with pytest.raises(CredentialError) as exc_info:
+            creds.validate_for_tools(["web_search"])
+
+        error_msg = str(exc_info.value)
+        assert "BRAVE_SEARCH_API_KEY" in error_msg
+        assert "web_search" in error_msg
+        assert "brave.com" in error_msg  # help URL
+
+    def test_validate_for_tools_passes_when_present(self, monkeypatch):
+        """validate_for_tools() succeeds when all required credentials are set."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise
+        creds.validate_for_tools(["web_search", "file_read"])
+
+    def test_validate_for_tools_passes_for_tools_without_credentials(self):
+        """validate_for_tools() succeeds for tools that don't need credentials."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise - file_read doesn't need credentials
+        creds.validate_for_tools(["file_read"])
+
+    def test_validate_for_tools_passes_for_empty_list(self):
+        """validate_for_tools() succeeds for empty tool list."""
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise
+        creds.validate_for_tools([])
+
+    def test_validate_for_tools_skips_optional_credentials(self, monkeypatch):
+        """validate_for_tools() doesn't fail for missing optional credentials."""
+        custom_specs = {
+            "optional_cred": CredentialSpec(
+                env_var="OPTIONAL_KEY",
+                tools=["optional_tool"],
+                required=False,  # Optional
+            )
+        }
+        monkeypatch.delenv("OPTIONAL_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+
+        # Should not raise because credential is optional
+        creds.validate_for_tools(["optional_tool"])
+
+
+class TestCredentialStoreAdapterForTesting:
+    """Tests for test factory method."""
+
+    def test_for_testing_uses_overrides(self):
+        """for_testing() uses provided override values."""
+        creds = CredentialStoreAdapter.for_testing({"brave_search": "mock-key"})
+
+        assert creds.get("brave_search") == "mock-key"
+
+    def test_for_testing_ignores_env(self, monkeypatch):
+        """for_testing() ignores actual environment variables."""
+        monkeypatch.setenv("BRAVE_SEARCH_API_KEY", "real-key")
+
+        creds = CredentialStoreAdapter.for_testing({"brave_search": "mock-key"})
+
+        assert creds.get("brave_search") == "mock-key"
+
+    def test_for_testing_validation_passes_with_overrides(self):
+        """for_testing() credentials pass validation."""
+        creds = CredentialStoreAdapter.for_testing({"brave_search": "mock-key"})
+
+        # Should not raise
+        creds.validate_for_tools(["web_search"])
+
+    def test_for_testing_validation_fails_without_override(self, monkeypatch):
+        """for_testing() without override still fails validation."""
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.for_testing({})  # No overrides
+
+        with pytest.raises(CredentialError):
+            creds.validate_for_tools(["web_search"])
+
+    def test_for_testing_with_custom_specs(self):
+        """for_testing() works with custom specs."""
+        custom_specs = {
+            "custom_cred": CredentialSpec(
+                env_var="CUSTOM_VAR",
+                tools=["custom_tool"],
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.for_testing(
+            {"custom_cred": "test-value"},
+            specs=custom_specs,
+        )
+
+        assert creds.get("custom_cred") == "test-value"
+
+
+class TestCredentialSpec:
+    """Tests for CredentialSpec dataclass."""
+
+    def test_default_values(self):
+        """CredentialSpec has sensible defaults."""
+        spec = CredentialSpec(env_var="TEST_VAR")
+
+        assert spec.env_var == "TEST_VAR"
+        assert spec.tools == []
+        assert spec.node_types == []
+        assert spec.required is True
+        assert spec.startup_required is False
+        assert spec.help_url == ""
+        assert spec.description == ""
+
+    def test_all_values(self):
+        """CredentialSpec accepts all values."""
+        spec = CredentialSpec(
+            env_var="API_KEY",
+            tools=["tool_a", "tool_b"],
+            node_types=["llm_generate"],
+            required=False,
+            startup_required=True,
+            help_url="https://example.com",
+            description="Test API key",
+        )
+
+        assert spec.env_var == "API_KEY"
+        assert spec.tools == ["tool_a", "tool_b"]
+        assert spec.node_types == ["llm_generate"]
+        assert spec.required is False
+        assert spec.startup_required is True
+        assert spec.help_url == "https://example.com"
+        assert spec.description == "Test API key"
+
+
+class TestCredentialSpecs:
+    """Tests for the CREDENTIAL_SPECS constant."""
+
+    def test_brave_search_spec_exists(self):
+        """CREDENTIAL_SPECS includes brave_search."""
+        assert "brave_search" in CREDENTIAL_SPECS
+
+        spec = CREDENTIAL_SPECS["brave_search"]
+        assert spec.env_var == "BRAVE_SEARCH_API_KEY"
+        assert "web_search" in spec.tools
+        assert spec.required is True
+        assert spec.startup_required is False
+        assert "brave.com" in spec.help_url
+
+    def test_anthropic_spec_exists(self):
+        """CREDENTIAL_SPECS includes anthropic with startup_required=True."""
+        assert "anthropic" in CREDENTIAL_SPECS
+
+        spec = CREDENTIAL_SPECS["anthropic"]
+        assert spec.env_var == "ANTHROPIC_API_KEY"
+        assert spec.tools == []
+        assert "llm_generate" in spec.node_types
+        assert "llm_tool_use" in spec.node_types
+        assert spec.required is False
+        assert spec.startup_required is False
+        assert "anthropic.com" in spec.help_url
+
+
+class TestNodeTypeValidation:
+    """Tests for node type credential validation."""
+
+    def test_get_missing_for_node_types_returns_missing(self, monkeypatch):
+        """get_missing_for_node_types() returns missing credentials."""
+        monkeypatch.delenv("REQUIRED_KEY", raising=False)
+
+        custom_specs = {
+            "required_cred": CredentialSpec(
+                env_var="REQUIRED_KEY",
+                node_types=["required_node"],
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+        missing = creds.get_missing_for_node_types(["required_node"])
+
+        assert len(missing) == 1
+        cred_name, spec = missing[0]
+        assert cred_name == "required_cred"
+        assert spec.env_var == "REQUIRED_KEY"
+
+    def test_get_missing_for_node_types_returns_empty_when_present(self, monkeypatch):
+        """get_missing_for_node_types() returns empty when credentials present."""
+        monkeypatch.setenv("REQUIRED_KEY", "test-key")
+
+        custom_specs = {
+            "required_cred": CredentialSpec(
+                env_var="REQUIRED_KEY",
+                node_types=["required_node"],
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+        missing = creds.get_missing_for_node_types(["required_node"])
+
+        assert missing == []
+
+    def test_get_missing_for_node_types_ignores_unknown_types(self, monkeypatch):
+        """get_missing_for_node_types() ignores node types without credentials."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+        missing = creds.get_missing_for_node_types(["unknown_type", "another_type"])
+
+        assert missing == []
+
+    def test_validate_for_node_types_raises_for_missing(self, monkeypatch):
+        """validate_for_node_types() raises CredentialError when missing."""
+        monkeypatch.delenv("REQUIRED_KEY", raising=False)
+
+        custom_specs = {
+            "required_cred": CredentialSpec(
+                env_var="REQUIRED_KEY",
+                node_types=["required_node"],
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+
+        with pytest.raises(CredentialError) as exc_info:
+            creds.validate_for_node_types(["required_node"])
+
+        error_msg = str(exc_info.value)
+        assert "REQUIRED_KEY" in error_msg
+        assert "required_node" in error_msg
+
+    def test_validate_for_node_types_passes_when_present(self, monkeypatch):
+        """validate_for_node_types() passes when credentials present."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise
+        creds.validate_for_node_types(["llm_generate", "llm_tool_use"])
+
+
+class TestStartupValidation:
+    """Tests for startup credential validation."""
+
+    def test_validate_startup_raises_for_missing(self, monkeypatch):
+        """validate_startup() raises CredentialError when startup creds missing."""
+        monkeypatch.delenv("STARTUP_KEY", raising=False)
+
+        custom_specs = {
+            "startup_cred": CredentialSpec(
+                env_var="STARTUP_KEY",
+                startup_required=True,
+                required=True,
+            )
+        }
+
+        creds = CredentialStoreAdapter.with_env_storage(specs=custom_specs)
+
+        with pytest.raises(CredentialError) as exc_info:
+            creds.validate_startup()
+
+        error_msg = str(exc_info.value)
+        assert "STARTUP_KEY" in error_msg
+        assert "Server startup failed" in error_msg
+
+    def test_validate_startup_passes_when_present(self, monkeypatch):
+        """validate_startup() passes when all startup creds are set."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise
+        creds.validate_startup()
+
+    def test_validate_startup_ignores_non_startup_creds(self, monkeypatch):
+        """validate_startup() ignores credentials without startup_required=True."""
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.delenv("BRAVE_SEARCH_API_KEY", raising=False)
+
+        creds = CredentialStoreAdapter.with_env_storage()
+
+        # Should not raise - BRAVE_SEARCH_API_KEY is not startup_required
+        creds.validate_startup()
+
+    def test_validate_startup_with_test_overrides(self):
+        """validate_startup() works with for_testing() overrides."""
+        creds = CredentialStoreAdapter.for_testing({"anthropic": "test-key"})
+
+        # Should not raise
+        creds.validate_startup()
